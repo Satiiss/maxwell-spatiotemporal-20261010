@@ -425,19 +425,23 @@ class ExperimentRunner:
         return self.formal_units
 
     def formal(self):
-        if self.stimulation['formal'].get('schedule_mode') in ('pair_batches','dt_sessions'):
-            if self.stimulation['formal'].get('schedule_mode')=='dt_sessions':
+        mode = self.stimulation['formal'].get('schedule_mode')
+        if mode in ('pair_batches', 'dt_sessions', 'rcb_short'):
+            if mode == 'rcb_short':
+                from .rcb_short import run_rcb_short
+                actual = run_rcb_short(self)
+            elif mode == 'dt_sessions':
                 from .dt_sessions import run_dt_session
-                actual=run_dt_session(self)
+                actual = run_dt_session(self)
             else:
                 from .pair_batches import run_pair_batches
-                actual=run_pair_batches(self)
-            self.result=dict(status='complete',synthetic=not self.backend.realtime,
+                actual = run_pair_batches(self)
+            self.result = dict(status='complete', synthetic=not self.backend.realtime,
                 raw_recording=self.system['maxwell']['raw_recording'],
                 recording_mode='raw' if self.system['maxwell']['raw_recording'] else 'spikes_events',
-                execution_scope='formal_only',formal_started=True,probe_trial_count=0,
-                selected_formal_units=self.formal_units,analysis_pipeline_deferred=True,completed_utc=utc_now(),
-                raw_data=str(self.run_dir/'raw_data'/'spatiotemporal'),**actual)
+                execution_scope='formal_only', formal_started=True, probe_trial_count=0,
+                selected_formal_units=self.formal_units, analysis_pipeline_deferred=True, completed_utc=utc_now(),
+                raw_data=str(self.run_dir / 'raw_data' / 'spatiotemporal'), **actual)
             return
         cfg = self.stimulation["formal"]
         stages = formal_conditions(self.formal_units, cfg["dt_ms"])
@@ -492,9 +496,11 @@ class ExperimentRunner:
         try:
             self.initialize()
             if self.formal_routing_check:
-                pool = self.backend.route([e for u in self.formal_units for e in u["electrodes"]])
-                if len(pool) != 6 or len(set(pool.values())) != 6:
-                    raise ValueError("正式六电极必须独立路由到6个不同刺激单元")
+                requested = [e for u in self.formal_units for e in u["electrodes"]]
+                pool = self.backend.route(requested)
+                expected_n = len(requested)
+                if len(pool) != expected_n or len(set(pool.values())) != expected_n:
+                    raise ValueError(f"正式{expected_n}电极必须独立路由到{expected_n}个不同刺激单元")
                 self.result = dict(status="formal_routing_check_complete", execution_scope=self.execution_scope,
                     synthetic=not self.backend.realtime, formal_started=False, formal_trial_count=0,
                     probe_trial_count=0, stimulation_sent=False, selected_formal_units=self.formal_units,

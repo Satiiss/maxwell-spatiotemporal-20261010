@@ -69,6 +69,8 @@ class MockBackend:
         ids = [first_id, first_id + 1] if condition.kind == "temporal" else [first_id]
         for onset, event_id in zip(onsets, ids):
             self.events.append((onset, event_id, f"condition {condition.name} type {condition.kind}"))
+            if condition.kind == "sham":
+                continue
             # Population artifact spread across 104 channels; not claimed to model biology.
             channels = self.rng.choice([r["channel"] for r in self.mapping], size=440)
             for s, channel in zip(onset + self.rng.uniform(0.0001, 0.0019, 440), channels):
@@ -110,6 +112,26 @@ class MockBackend:
             if self.system["maxwell"]["raw_recording"]:
                 seg.create_dataset("groups/exp/frame_nos", data=[origin, origin + round(duration * fs) - 1])
                 seg.create_dataset("groups/exp/channels", data=[r["channel"] for r in self.mapping])
+                if self.system["mock"].get("write_mock_raw"):
+                    n_frames = max(2, round(duration * fs))
+                    n_ch = len(self.mapping)
+                    # Compact synthetic int16 waveform (~1 LSB = 6.2 uV proxy) for QC tool tests.
+                    raw = self.rng.normal(512.0, 2.0, size=(n_ch, n_frames)).astype(np.float32)
+                    for t_ev, _, msg in self.events:
+                        if "type sham" in msg:
+                            continue
+                        idx = round(t_ev * fs)
+                        if 0 <= idx < n_frames:
+                            end_neg = min(n_frames, idx + 6)
+                            end_pos = min(n_frames, idx + 12)
+                            end_tail = min(n_frames, idx + 45)
+                            raw[:16, idx:end_neg] -= 300.0
+                            if end_pos > end_neg:
+                                raw[:16, end_neg:end_pos] += 260.0
+                            if end_tail > end_pos:
+                                decay = np.exp(-np.arange(end_tail - end_pos, dtype=np.float32) / 8.0) * 60.0
+                                raw[:16, end_pos:end_tail] += decay[None, :]
+                    seg.create_dataset("groups/exp/raw", data=np.clip(raw, 0, 1023).astype(np.int16), compression="gzip")
             else:
                 token = uuid.uuid4().hex
                 markers = np.array([(origin + frame, 1, BOUNDARY_IDS[role],

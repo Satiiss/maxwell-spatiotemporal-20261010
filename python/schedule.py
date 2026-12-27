@@ -94,6 +94,8 @@ def waveform_commands(condition, protocol, lsb_mv, first_event_id):
             commands.extend([("dac", (mode, 512, 512)), ("delay", (gap,))])
         commands.extend([("dac", (mode, positive, positive)), ("delay", (phase,)),
                          ("dac", (mode, 512, 512))])
+    if condition.kind == "sham":
+        return [("event", (first_event_id, 1))]
     if condition.kind == "synchronous":
         pulse(3, first_event_id, 1)  # Simultaneous DAC0 and DAC1 update.
     else:

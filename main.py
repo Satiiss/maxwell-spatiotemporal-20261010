@@ -98,13 +98,16 @@ def validate(system, stimulation, hardware=False, probe_only=False):
         raise ValueError("时序间隔模式必须显式设置")
     if not probe_only:
         schedule_mode=stimulation['formal'].get('schedule_mode','legacy')
-        if schedule_mode=='pair_batches':
+        if schedule_mode == 'pair_batches':
             from python.pair_batches import validate_batch_config
             validate_batch_config(stimulation['formal'])
-        elif schedule_mode=='dt_sessions':
+        elif schedule_mode == 'dt_sessions':
             from python.dt_sessions import validate_session_config
             validate_session_config(stimulation['formal'])
-        elif schedule_mode!='legacy' or stimulation['formal']['condition_order']!='cyclic':
+        elif schedule_mode == 'rcb_short':
+            from python.rcb_short import validate_rcb_config
+            validate_rcb_config(stimulation['formal'], stimulation['protocol'])
+        elif schedule_mode != 'legacy' or stimulation['formal']['condition_order'] != 'cyclic':
             raise ValueError('未识别的正式调度；旧方案要求cyclic')
     if system["routing"]["mode"] != "pool_fast" or not system["routing"]["require_unique_stim_units"]:
         raise ValueError("交叉条件必须快切，且禁止共用stim unit")
@@ -185,9 +188,28 @@ def make_plan(system, stimulation, probe_only=False, formal_units=None):
                     pending_inputs=["cfg_path", "culture", "candidate_centers", "probe.threshold_rule"],
                     full_analysis_deferred=True)
     from python.schedule import formal_conditions, round_robin, Condition, next_onset_interval, pulse_duration_sec
+    formal = stimulation["formal"]
+    if formal.get("schedule_mode") == "rcb_short":
+        from python.rcb_short import default_rcb_placeholder, build_rcb_schedule, rcb_plan
+        units, ref = (formal_units if isinstance(formal_units, tuple) else default_rcb_placeholder(formal_units))
+        schedule_details = rcb_plan(build_rcb_schedule(units, ref, formal), system, stimulation, ref)
+        return dict(execution_scope="full", temporal_interval_mode=formal["temporal_interval_mode"],
+                    trial_interval_sec=formal["trial_interval_sec"],
+                    sequence_initial_delay_sec=stimulation["protocol"]["sequence_initial_delay_samples"] * 50e-6,
+                    routing_settle_sec=float(system["routing"]["settle_wait_ms"]) / 1000,
+                    switch_policy="complete_sequence_and_rest_before_switch",
+                    recording_mode="raw" if system["maxwell"]["raw_recording"] else "spikes_events",
+                    time_origin_source="raw_frame_numbers" if system["maxwell"]["raw_recording"] else "h5_boundary_events",
+                    raw_uncompressed_bytes_at_1024_channels_20khz=(
+                        schedule_details["formal_nominal_duration_sec"] * 1024 * 20000 * 2
+                        if system["maxwell"]["raw_recording"] else 0),
+                    full_raw_reference_bytes_at_1024_channels_20khz=(
+                        schedule_details["formal_nominal_duration_sec"] * 1024 * 20000 * 2),
+                    spikes_events_size_estimate_bytes=None,
+                    pending_inputs=["cfg_path", "culture", "formal_selection"],
+                    full_analysis_deferred=True, **schedule_details)
     units = formal_units or [dict(electrodes=[10 * i, 10 * i + 1]) for i in range(1, 4)]
     stages = formal_conditions(units, stimulation["formal"]["dt_ms"])
-    formal = stimulation["formal"]
     rounds = formal["trials_per_condition"]
     pulse_duration = pulse_duration_sec(stimulation["protocol"])
     initial_delay = stimulation["protocol"]["sequence_initial_delay_samples"] * 50e-6
@@ -264,8 +286,12 @@ def execute(system, stimulation, mode="mock", reporter=None, dry_run=False, quic
         from python.probe_handoff import load_probe_handoff
         handoff = load_probe_handoff(formal_from, system, stimulation, hardware=mode == "hardware")
     if formal_selection is not None:
-        from python.formal_selection import load_formal_selection
-        handoff = load_formal_selection(formal_selection, system, stimulation, hardware=mode == "hardware")
+        if stimulation["formal"].get("schedule_mode") == "rcb_short":
+            from python.rcb_short import load_rcb_selection
+            handoff = load_rcb_selection(formal_selection, system, stimulation, hardware=mode == "hardware")
+        else:
+            from python.formal_selection import load_formal_selection
+            handoff = load_formal_selection(formal_selection, system, stimulation, hardware=mode == "hardware")
         system["maxwell"]["raw_recording"] = handoff[1]["recording_mode"] == "raw"
     reporter = reporter or Reporter()
     run_dir = create_run(system)
@@ -281,7 +307,9 @@ def execute(system, stimulation, mode="mock", reporter=None, dry_run=False, quic
         if mode == "hardware" and not dry_run and probe_only and not routing_check:
             from python.acquisition_settings import validate_baseline_acquisition
             validate_baseline_acquisition(system)
-        plan = make_plan(system, stimulation, probe_only=probe_only, formal_units=handoff[0] if handoff else None)
+        plan = make_plan(system, stimulation, probe_only=probe_only,
+                         formal_units=handoff if (handoff and stimulation["formal"].get("schedule_mode") == "rcb_short")
+                         else (handoff[0] if handoff else None))
         if handoff is not None:
             from dataclasses import asdict
             from python.schedule import formal_conditions
@@ -293,7 +321,13 @@ def execute(system, stimulation, mode="mock", reporter=None, dry_run=False, quic
             if formal_selection is not None:
                 import shutil
                 shutil.copy2(formal_selection, run_dir / ("formal_selection_source" + Path(formal_selection).suffix))
-            if stimulation['formal'].get('schedule_mode') in ('pair_batches','dt_sessions'):
+            if stimulation['formal'].get('schedule_mode') == 'rcb_short':
+                from python.pair_batches import condition_manifest, schedule_manifest
+                from python.rcb_short import build_rcb_schedule
+                schedule = build_rcb_schedule(handoff[0], handoff[1], stimulation['formal'])
+                write_csv(run_dir / 'formal_condition_plan.csv', condition_manifest(schedule))
+                write_csv(run_dir / 'formal_schedule_plan.csv', schedule_manifest(schedule))
+            elif stimulation['formal'].get('schedule_mode') in ('pair_batches','dt_sessions'):
                 from python.pair_batches import build_batch_schedule,condition_manifest,schedule_manifest
                 if stimulation['formal'].get('schedule_mode')=='dt_sessions':
                     from python.dt_sessions import build_session_schedule
@@ -312,7 +346,8 @@ def execute(system, stimulation, mode="mock", reporter=None, dry_run=False, quic
                         formal_nominal_duration_sec=0, stimulation_sent=False,
                         raw_uncompressed_bytes_at_1024_channels_20khz=0)
         if formal_routing_check:
-            logging.info("run=%s | 仅检查正式六电极联合路由；不发刺激、不采集H5", run_dir)
+            n_sites = sum(len(u["electrodes"]) for u in handoff[0]) if handoff else 6
+            logging.info("run=%s | 仅检查正式%d电极联合路由；不发刺激、不采集H5", run_dir, n_sites)
         elif routing_check:
             plan.update(execution_scope="probe_routing_check", probe_trial_count=0, stimulation_sent=False)
         atomic_json(run_dir / "experiment_plan.json", plan)
