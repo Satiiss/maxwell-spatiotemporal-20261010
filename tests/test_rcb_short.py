@@ -95,7 +95,7 @@ class RcbShortChecks(unittest.TestCase):
                 configure_rcb_short(self.stim, dt_ms=bad_dt)
         validate(self.system, self.stim_rcb)
         cmds = waveform_commands(Condition("sham", "sham", (), ("sham",), 0.0, "sham"), self.stim_rcb["protocol"], 2.98, 42)
-        self.assertEqual(cmds, [("event", (42, 1))])
+        self.assertEqual(cmds, [("event", (42, 1)), ("delay", (2,))])
         self.assertFalse(any(op == "dac" for op, _ in cmds))
 
     def test_selection_layouts_and_duplicate_rejection(self):
@@ -212,6 +212,77 @@ class RcbShortChecks(unittest.TestCase):
         self.assertEqual(qc["sham_trial_count"], 1)
         self.assertEqual(qc["waveform_metrics"]["sham"]["saturation_frac_0_8ms"], 0.0)
         self.assertTrue((run / "qc" / "pilot_waveform_qc.png").is_file())
+
+    def _run_formal_with_dropped_events(self, blocks, drop_predicate):
+        from python.mock_backend import MockBackend
+
+        stim = configure_rcb_short(
+            self.stim,
+            blocks=blocks,
+            pre_spontaneous_sec=0.2,
+            post_spontaneous_sec=0.2,
+        )
+        stim["formal"]["trial_interval_sec"] = 0.2
+        stim["formal"]["recording_tail_sec"] = 0.1
+        self.system["mock"]["write_mock_raw"] = False
+        orig_stimulate = MockBackend.stimulate
+        dropped = []
+
+        def patched_stimulate(backend, sequence):
+            before = len(backend.events)
+            result = orig_stimulate(backend, sequence)
+            condition = sequence[0]
+            if drop_predicate(condition, dropped):
+                del backend.events[before:]
+                dropped.append(condition.name)
+            return result
+
+        with patch("python.experiment_runner.unit_map"), \
+             patch.object(MockBackend, "stimulate", patched_stimulate):
+            return execute(self.system, stim, formal_selection=self.sel_file)
+
+    def test_formal_rcb_tolerates_rare_missing_sham_and_runs_post_spont(self):
+        self.system["data"]["root"] = str(self.root / "outputs_miss_sham")
+        run = self._run_formal_with_dropped_events(
+            blocks=2,
+            drop_predicate=lambda cond, dropped: cond.kind == "sham" and len(dropped) == 0,
+        )
+        res = json.loads((run / "experiment_result.json").read_text(encoding="utf-8"))
+        self.assertEqual(res["status"], "complete")
+        self.assertEqual(len(res["missing_sham_trial_ids"]), 1)
+        self.assertEqual(len(list((run / "raw_data").rglob("*.raw.h5"))), 3)
+        stim_dir = run / "raw_data" / "spatiotemporal" / "02_stim"
+        self.assertTrue((run / "raw_data" / "spatiotemporal" / "03_post_spont").is_dir())
+        meta = json.loads((stim_dir / "segment_time_meta.json").read_text(encoding="utf-8"))
+        self.assertTrue(meta["verified"])
+        self.assertEqual(meta["errors"], [])
+        self.assertEqual(len(meta["warnings"]), 1)
+        self.assertEqual(meta["missing_sham_trial_ids"], res["missing_sham_trial_ids"])
+        with (stim_dir / "trial_manifest.csv").open(encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        unverified = [r for r in rows if r["timing_source"] != "h5_events"]
+        self.assertEqual(len(unverified), 1)
+        self.assertEqual(unverified[0]["kind"], "sham")
+        self.assertEqual(unverified[0]["timing_source"], "host_estimate_unverified")
+
+    def test_formal_rcb_still_fails_on_missing_real_stim_event(self):
+        self.system["data"]["root"] = str(self.root / "outputs_miss_real")
+        with self.assertRaisesRegex(ValueError, "刺激事件校验失败"):
+            self._run_formal_with_dropped_events(
+                blocks=2,
+                drop_predicate=lambda cond, dropped: cond.kind == "single" and len(dropped) == 0,
+            )
+        runs = list((self.root / "outputs_miss_real").glob("*_data"))
+        self.assertEqual(len(runs), 1)
+        self.assertFalse((runs[0] / "raw_data" / "spatiotemporal" / "03_post_spont").exists())
+
+    def test_formal_rcb_fails_when_all_sham_events_missing(self):
+        self.system["data"]["root"] = str(self.root / "outputs_miss_all_sham")
+        with self.assertRaisesRegex(ValueError, "sham缺失事件过多"):
+            self._run_formal_with_dropped_events(
+                blocks=3,
+                drop_predicate=lambda cond, dropped: cond.kind == "sham",
+            )
 
 
 if __name__ == "__main__":

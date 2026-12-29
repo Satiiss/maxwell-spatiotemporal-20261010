@@ -95,7 +95,9 @@ def waveform_commands(condition, protocol, lsb_mv, first_event_id):
         commands.extend([("dac", (mode, positive, positive)), ("delay", (phase,)),
                          ("dac", (mode, 512, 512))])
     if condition.kind == "sham":
-        return [("event", (first_event_id, 1))]
+        # Append a tiny 100 us trailing delay (zero DAC commands) so the FPGA
+        # sequence engine flushes the Event-only sequence cleanly before teardown.
+        return [("event", (first_event_id, 1)), ("delay", (2,))]
     if condition.kind == "synchronous":
         pulse(3, first_event_id, 1)  # Simultaneous DAC0 and DAC1 update.
     else:

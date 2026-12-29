@@ -512,10 +512,13 @@ def run_rcb_short(runner):
     runner.reporter.wait(float(cfg["recording_tail_sec"]), "刺激段尾部录制", realtime=runner.backend.realtime)
     if not runner.backend.realtime:
         runner.backend.advance(float(cfg["recording_tail_sec"]))
-    runner.finish_segment(total)
+    _, manifest_rows = runner.finish_segment(total, allow_missing_sham=not bool(cfg.get("pilot_mode")))
     if float(cfg["post_spontaneous_sec"]) > 0:
         runner.spontaneous(
             directory / "03_post_spont", block_name, "03_post_spont", float(cfg["post_spontaneous_sec"])
         )
     summary = {k: v for k, v in plan.items() if k != "schedule_steps"}
+    summary["missing_sham_trial_ids"] = [
+        int(r["trial_id"]) for r in manifest_rows if r["kind"] == "sham" and r["timing_source"] != "h5_events"
+    ]
     return summary

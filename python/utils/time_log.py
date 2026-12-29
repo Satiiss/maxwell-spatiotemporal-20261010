@@ -52,18 +52,30 @@ class SegmentStimLog:
             handle.flush()
             os.fsync(handle.fileno())
 
-    def finalize(self, session, expected_rows, allow_estimated=False):
+    def finalize(self, session, expected_rows, allow_estimated=False, allow_missing_sham=False):
         events = {}
         for event in session.events:
             events.setdefault(event["event_id"], []).append(event["time_sec"])
         pulse_rows = []
         errors = []
+        warnings = []
+        missing_sham_trial_ids = []
+        sham_rows = sum(1 for r in self.rows if r["kind"] == "sham")
         for row in self.rows:
             onset_times = []
             for index, event_id in enumerate(row["event_ids"], 1):
                 values = events.get(event_id, [])
                 if len(values) != 1:
-                    errors.append(f"event_id={event_id}存在{len(values)}个事件，预期1个")
+                    if allow_missing_sham and row["kind"] == "sham" and len(values) == 0:
+                        msg = (
+                            f"sham trial {row['trial_id']} event_id={event_id}存在0个事件，"
+                            "预期1个（已标为host_estimate_unverified，不中断后续自发段）"
+                        )
+                        warnings.append(msg)
+                        missing_sham_trial_ids.append(row["trial_id"])
+                        logging.warning("段 %s %s", self.segment_name, msg)
+                    else:
+                        errors.append(f"event_id={event_id}存在{len(values)}个事件，预期1个")
                     t = row["estimated_onsets_sec"][index - 1]
                     source = "host_estimate_unverified"
                 else:
@@ -84,6 +96,14 @@ class SegmentStimLog:
                 actual = 1000 * (onset_times[1] - onset_times[0])
                 if abs(actual - row["dt_ms"]) > max(0.05, 1000 / session.sampling_hz) + 1e-6:
                     errors.append(f"trial {row['trial_id']}: 实际dt={actual}ms，要求{row['dt_ms']}ms")
+        if allow_missing_sham and missing_sham_trial_ids:
+            max_allowed_missing_sham = max(3, int(0.15 * sham_rows))
+            if len(missing_sham_trial_ids) > max_allowed_missing_sham or (
+                sham_rows >= 3 and len(missing_sham_trial_ids) == sham_rows
+            ):
+                errors.append(
+                    f"sham缺失事件过多（{len(missing_sham_trial_ids)}/{sham_rows}），怀疑事件通道系统性异常"
+                )
         if len(self.rows) != expected_rows:
             errors.append(f"trial数 {len(self.rows)} 与预期 {expected_rows} 不符")
         flat_rows = [dict(r, electrodes=json.dumps(r["electrodes"]), event_ids=json.dumps(r["event_ids"]),
@@ -97,7 +117,10 @@ class SegmentStimLog:
             handle.write(f"# block: {self.block}\n# phase: {self.phase}\n# segment_name: {self.segment_name}\n")
             handle.write(f"# record_start_epoch: {self.origin}\n# pulse_count: {len(times)}\n# generated_utc: {utc_now()}\n")
             handle.write(f"# time_origin_source: {getattr(session, 'time_origin_source', 'raw_frame_numbers')}\n")
-            handle.write("# source: " + ("HOST_ESTIMATE_UNVERIFIED" if errors else "H5_EVENTS") + "\n")
+            source_label = "HOST_ESTIMATE_UNVERIFIED" if errors else (
+                "H5_EVENTS_WITH_SHAM_WARNINGS" if warnings else "H5_EVENTS"
+            )
+            handle.write("# source: " + source_label + "\n")
             for t in times:
                 handle.write(f"{t:.9f}\n")
         atomic_json(self.phase_dir / "segment_time_meta.json", dict(block=self.block, phase=self.phase,
@@ -105,7 +128,9 @@ class SegmentStimLog:
                     sampling_hz=session.sampling_hz, frame_origin=session.frame_origin, stim_times_sec=times,
                     time_origin_source=getattr(session, "time_origin_source", "raw_frame_numbers"),
                     analysis_duration_sec=getattr(session, "duration_sec", None),
-                    pulse_count=len(times), errors=errors, closed=True, verified=not errors))
+                    pulse_count=len(times), errors=errors, warnings=warnings,
+                    missing_sham_trial_ids=missing_sham_trial_ids, sham_warnings_present=bool(warnings),
+                    closed=True, verified=not errors))
         if errors and not allow_estimated:
             raise ValueError("刺激事件校验失败：" + "; ".join(errors[:10]))
         return self.rows

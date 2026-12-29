@@ -147,7 +147,7 @@ class ExperimentRunner:
             if not self.backend.realtime:
                 self.backend.advance(.1)
 
-    def finish_segment(self, expected_trials=0):
+    def finish_segment(self, expected_trials=0, allow_missing_sham=False):
         log = self.current_log
         path = self.backend.finish_segment()
         self.audit.add("record_end", block=log.block, phase=log.phase, segment_name=log.segment_name)
@@ -168,7 +168,7 @@ class ExperimentRunner:
             sampling_hz=session.sampling_hz, analysis_duration_sec=session.duration_sec,
             note="边界事件间的分析区间；不声称起点是文件首帧" if session.time_origin_source == "h5_boundary_events" else "原始录制帧区间"))
         if expected_trials or log.rows:
-            rows = log.finalize(session, expected_trials)
+            rows = log.finalize(session, expected_trials, allow_missing_sham=allow_missing_sham)
         else:
             rows = []
         self.completed_segments.append(dict(path=str(path), phase=log.phase, closed=True, verified=True))
