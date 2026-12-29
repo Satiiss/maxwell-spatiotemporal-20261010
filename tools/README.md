@@ -8,6 +8,7 @@
 | 文件 | 用途 |
 |---|---|
 | `analyze_baseline.py` | 自发基线burst、网络与候选分析 |
+| `check_baseline_qc.py` | 上机前自发基线快速只读质检（非爆发背景、爆发占位、40 ms P90、模拟 sham 重尾与分分钟平稳性；不连接设备、不读 raw 电压） |
 | `prepare_additional_probe.py` | 从原Probe快照及--centers编号或--review草稿生成独立补测配置；自动匹配邻居及新编号，校验来源与旧位点排斥，不刺激 |
 | `prepare_repeat_probe.py` | 整轮重测准备；在文件顶部填写来源，恢复来源链全部原unit/四电极/编号，生成新配置，不刺激 |
 | `inspect_recording_settings.py` | 只读检查基线及Probe采集设置 |
@@ -76,3 +77,20 @@ python -B tools/plot_probe_rasters.py --run data/20261011_152853_data --electrod
 省略硬件标志只显示配置，不连接设备。实际采集设置会打印并写入`recording_check.json`供核对。
 已有文件使用`python -B tools/check_formal_recording.py --h5 /实际路径/storage_check.raw.h5`
 只读复核；该选项与硬件标志互斥，不连接SDK、不重录、不写回原文件。
+
+## 上机前自发基线快速质检（`check_baseline_qc.py`）
+
+只读检查 3–10 分钟自发基线录制（不连接设备、不修改原文件、不读取 `raw` 连续电压），
+同时给出非爆发背景发放率、爆发频率与时间占比、模拟 40 ms 窗 P90、模拟 7 ms `sham` 残差重尾、
+分分钟平稳性及 `PASS` / `WARN` / `FAIL` 分项建议（默认生成 `baseline_qc.json` 与英文标签 `baseline_qc.png`）：
+
+```bash
+# 直接检查刚录完的单文件 *.raw.h5（无需传 CFG，自动读 H5 内置映射）
+python -B tools/check_baseline_qc.py /实际路径/network.raw.h5
+
+# 检查完整实验运行目录（自动定位 01_pre_spont/*.raw.h5）
+python -B tools/check_baseline_qc.py data/20261227_212430_data
+
+# 仅终端查看，不写入任何文件
+python -B tools/check_baseline_qc.py /实际路径/network.raw.h5 --no-save
+```
