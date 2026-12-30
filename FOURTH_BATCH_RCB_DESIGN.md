@@ -2,15 +2,15 @@
 
 本分支从 `third-batch-dt-sessions` 派生，保留原有的 Probe 入口与第二、第三批全部正式入口不变，新增独立入口 `run_formal_rcb.py` 与质检脚本。
 
-## 1. Probe 筛选是否需要修改
+## 1. Probe 筛选与早窗复核
 
-**不需要修改 `run_probe.py`。** 继续使用现有 Probe 流程对新盘子筛选候选位点即可。Probe 完成后，可运行只读辅助脚本核查 `3–10 ms` 早窗响应以及前 5 次与后 5 次重复性：
+`run_probe.py` 现已内置 `3–10 ms` 早窗响应、前后半程重复性与单次试次空间留一余弦相似度指标，默认采用只读提示模式（`ENFORCE_EARLY_WINDOW_QC = False`），保持原有 `10–50 ms` 配对 `6/10` 判定向后兼容；如需用早窗分级同步拦截不合格位点，可在 `run_probe.py` 顶部将 `ENFORCE_EARLY_WINDOW_QC` 改为 `True`。Probe 完成后，可运行只读复核工具查看分级并自动生成 RCB 四位点推荐：
 
 ```bash
 python tools/review_probe_early_window.py data/YOUR_PROBE_RUN
 ```
 
-脚本会在 `pre_experiment/probe_early_window_review.csv` 输出汇总，不改动原始 Probe 文件。
+脚本会在 `pre_experiment/`（或 `--out-dir` 指定目录）输出 `probe_early_window_review.csv`、`probe_early_window_recommendation.json` 与诊断图 `probe_early_window_review.png`，并打印可直接粘贴到 `run_formal_rcb.py` 的 `SELECTION["units"]` 片段；全程只读，不改动原始 Probe 文件。
 
 ## 2. 实验结构与参数
 

@@ -16,12 +16,14 @@ EVENT_THRESHOLD = None
 AMPLIFIER_GAIN = None
 CENTER_ELECTRODES = []  # Electrode IDs, in the order you want to test them.
 MIN_SUCCESS_TRIALS = 6  # Inclusive count out of 10 complete trials.
+ENFORCE_EARLY_WINDOW_QC = False  # Advisory by default; set True to gate eligibility on 3-10 ms QC.
 # End editable section. No old Probe run, candidate review file or mode flag is needed.
 
 
 def configure_probe(system, stimulation, centers, *, minimum=6, culture_div=None,
                     culture_id=None, baseline_h5=None, cfg_path=None,
-                    event_threshold=None, amplifier_gain=None):
+                    event_threshold=None, amplifier_gain=None,
+                    enforce_early_window_qc=False):
     """Build this round's config in memory; never edit the source YAML or old results."""
     import copy
     import math
@@ -60,7 +62,7 @@ def configure_probe(system, stimulation, centers, *, minimum=6, culture_div=None
         threshold_rule="paired_pre_stim_ratio", paired_baseline_window_ms=[-50., -10.],
         response_window_ms=[10., 50.], response_to_baseline_ratio=1.5,
         min_success_trials=minimum, enforce_artifact_qc=False, artifact_window_ms=[0., 3.],
-        recording_tail_sec=1.)
+        recording_tail_sec=1., enforce_early_window_qc=bool(enforce_early_window_qc))
     stimulation["protocol"].update(amplitude_mv=400., pulse_width_us=300,
         inter_phase_interval_us=0, polarity="negative_first")
     return system, stimulation
@@ -101,7 +103,8 @@ def main():
     system, stimulation = configure_probe(system, stimulation, CENTER_ELECTRODES,
         minimum=MIN_SUCCESS_TRIALS, culture_div=CULTURE_DIV, culture_id=CULTURE_ID,
         baseline_h5=BASELINE_H5, cfg_path=CFG_PATH,
-        event_threshold=EVENT_THRESHOLD, amplifier_gain=AMPLIFIER_GAIN)
+        event_threshold=EVENT_THRESHOLD, amplifier_gain=AMPLIFIER_GAIN,
+        enforce_early_window_qc=ENFORCE_EARLY_WINDOW_QC)
     plan = preflight(system, stimulation)
     print("开始真实Probe刺激" if args.enable_hardware else "仅预演，不连接设备、不发送刺激", flush=True)
     print(f"培养物={system['culture']}；CFG={system['electrode_map']['cfg_path']}", flush=True)
@@ -116,6 +119,8 @@ def main():
     result = json.loads((run / "experiment_plan.json").read_text(encoding="utf-8"))
     print(f"本轮计划={result['probe_trial_count']}次；结果目录: {run}")
     print(f"候选图: {run / 'pre_experiment/candidate_units.png'}")
+    if args.enable_hardware:
+        print(f"建议立即复核早窗 3-10 ms 质量与四位点推荐: python tools/review_probe_early_window.py {run}")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@
 | `review_probe_rate_variance.py` | 独立发放率方差对照 |
 | `plot_probe_rasters.py` | 从现有H5绘制毫秒级局部及刺激对齐图 |
 | `review_probe_paired_ratio.py` | 对旧Probe试算后10–50ms严格大于同次前−50至−10ms的1.5倍 |
+| `review_probe_early_window.py` | 只读复核Probe早窗3–10ms响应、前后半程重复性与空间LOO余弦，输出CSV/JSON/PNG及RCB四位点自动推荐 |
 | `probe_rate_variance.py` | 发放率对照的辅助模块，由入口调用 |
 | `probe_raster_review.py` | 刺激对齐和局部绘图辅助模块，由入口调用 |
 | `analyze_recordings.py` | 独立H5路径输入；顶部填写一个或多个文件、角色、可选CFG/trial表，固定命令运行；质检、活动/burst、条件响应和描述性前后比较 |

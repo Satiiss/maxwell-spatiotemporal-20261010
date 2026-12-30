@@ -5,6 +5,273 @@ import math
 import numpy as np
 
 
+DEFAULT_EARLY_WINDOW_CRITERIA = {
+    "early_window_ms": (3.0, 10.0),
+    "baseline_window_ms": (-50.0, -10.0),
+    "ratio": 1.5,
+    "strong": {
+        "net_median_min": 60.0,
+        "pass_fraction_min": 0.8,
+        "ratio_min": 0.5,
+        "ratio_max": 2.0,
+        "loo_cos_min": 0.70,
+    },
+    "usable": {
+        "net_median_min": 35.0,
+        "pass_fraction_min": 0.6,
+        "ratio_min": 0.4,
+        "ratio_max": 2.5,
+        "loo_cos_min": 0.60,
+    },
+}
+
+
+def _finite_or_none(v):
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def compute_early_spatial_matrix(session, stim_times, early_window_ms=(3.0, 10.0)):
+    """Count spikes per trial and channel in [t0+lo, t0+hi) ms.
+
+    Returns float64 array of shape (len(stim_times), n_channels), or None when
+    ``session`` has no ``channels`` attribute.
+    """
+    channels = getattr(session, "channels", None)
+    if channels is None:
+        return None
+    times = np.asarray(session.times, dtype=float)
+    ch_arr = np.asarray(channels, dtype=np.int64)
+    if times.size > 1 and np.any(np.diff(times) < 0):
+        order = np.argsort(times, kind="stable")
+        times = times[order]
+        ch_arr = ch_arr[order]
+    stim_times = np.asarray(stim_times, dtype=float)
+    mapping = getattr(session, "mapping", None)
+    if mapping:
+        ch_ids = np.array(list(dict.fromkeys(int(r["channel"]) for r in mapping)), dtype=np.int64)
+    elif ch_arr.size:
+        ch_ids = np.unique(ch_arr)
+    else:
+        ch_ids = np.array([], dtype=np.int64)
+    n_trials = len(stim_times)
+    n_ch = len(ch_ids)
+    mat = np.zeros((n_trials, n_ch), dtype=np.float64)
+    if n_trials == 0 or n_ch == 0 or times.size == 0:
+        return mat
+    ch_to_col = {int(c): idx for idx, c in enumerate(ch_ids)}
+    lo, hi = map(float, early_window_ms)
+    starts = stim_times + lo / 1000.0
+    ends = stim_times + hi / 1000.0
+    i_starts = np.searchsorted(times, starts, side="left")
+    i_ends = np.searchsorted(times, ends, side="left")
+    for row_idx, (i0, i1) in enumerate(zip(i_starts, i_ends)):
+        if i1 <= i0:
+            continue
+        cols = [ch_to_col[c] for c in ch_arr[i0:i1].tolist() if c in ch_to_col]
+        if cols:
+            mat[row_idx] = np.bincount(cols, minlength=n_ch)
+    return mat
+
+
+def _strict_loo_cosine_stats(X):
+    """Leave-one-out single-trial spatial cosine similarity statistics.
+
+    ``pct_ge_070`` is a percentage in [0, 100]. All float fields are JSON-safe.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    if X.ndim != 2 or X.shape[0] == 0:
+        return dict(n_valid=0, n_zero_trial=0, median=None, q25=None, q75=None, pct_ge_070=None)
+    norms = np.linalg.norm(X, axis=1)
+    n_zero_trial = int(np.sum(norms <= 0.0))
+    if X.shape[0] < 2 or X.shape[1] == 0:
+        return dict(n_valid=0, n_zero_trial=n_zero_trial, median=None, q25=None, q75=None, pct_ge_070=None)
+    total = np.sum(X, axis=0)
+    cos_vals = []
+    for i in range(X.shape[0]):
+        if norms[i] <= 0.0 or not math.isfinite(float(norms[i])):
+            continue
+        template = total - X[i]
+        t_norm = float(np.linalg.norm(template))
+        if t_norm <= 0.0 or not math.isfinite(t_norm):
+            continue
+        val = float(np.dot(X[i], template) / (float(norms[i]) * t_norm))
+        if math.isfinite(val):
+            cos_vals.append(val)
+    if not cos_vals:
+        return dict(n_valid=0, n_zero_trial=n_zero_trial, median=None, q25=None, q75=None, pct_ge_070=None)
+    arr = np.asarray(cos_vals, dtype=np.float64)
+    return dict(
+        n_valid=int(arr.size),
+        n_zero_trial=n_zero_trial,
+        median=_finite_or_none(np.median(arr)),
+        q25=_finite_or_none(np.percentile(arr, 25)),
+        q75=_finite_or_none(np.percentile(arr, 75)),
+        pct_ge_070=_finite_or_none(100.0 * np.mean(arr >= 0.70)),
+    )
+
+
+def compute_early_window_metrics(
+    session,
+    stim_times,
+    *,
+    early_window_ms=(3.0, 10.0),
+    baseline_window_ms=(-50.0, -10.0),
+    ratio=1.5,
+    criteria=None,
+    fallback_baseline_mean=None,
+    fallback_baseline_window_ms=40.0,
+):
+    """Compute early 3-10 ms response strength, repeatability, and LOO cosine metrics."""
+    crit = criteria if criteria is not None else DEFAULT_EARLY_WINDOW_CRITERIA
+    stim_times = np.asarray(stim_times, dtype=float)
+    n = len(stim_times)
+    lo, hi = map(float, early_window_ms)
+    b_lo, b_hi = map(float, baseline_window_ms)
+    scale = (hi - lo) / (b_hi - b_lo)
+    has_pre_window = bool(n > 0 and np.all(stim_times + b_lo / 1000.0 >= 0.0))
+
+    if n == 0:
+        summary = dict(
+            early_3_10ms_mean=None,
+            early_3_10ms_median=None,
+            early_3_10ms_net_mean=None,
+            early_3_10ms_net_median=None,
+            early_3_10ms_base_scaled_median=None,
+            early_3_10ms_snr=None,
+            early_3_10ms_pass_trials=0,
+            early_3_10ms_first_half=None,
+            early_3_10ms_last_half=None,
+            early_3_10ms_ratio_last_first=None,
+            early_3_10ms_loo_cos_median=None,
+            early_3_10ms_loo_cos_pct_ge_070=None,
+            early_3_10ms_prestim_burst_trials=0,
+            early_3_10ms_has_pre_window=False,
+            early_3_10ms_grade="WEAK",
+            early_3_10ms_eligible=False,
+            early_3_10ms_reasons=["no_trials"],
+        )
+        return [], summary
+
+    if has_pre_window:
+        base_counts = count_windows(session.times, stim_times + b_lo / 1000.0, (b_hi - b_lo) / 1000.0)
+        base_scaled = base_counts.astype(float) * scale
+    else:
+        base_counts = None
+        if fallback_baseline_mean is not None:
+            fb_width = float(fallback_baseline_window_ms)
+            base_scaled = np.full(n, float(fallback_baseline_mean) * ((hi - lo) / fb_width), dtype=float)
+        else:
+            base_scaled = np.zeros(n, dtype=float)
+
+    early_raw = count_windows(session.times, stim_times + lo / 1000.0, (hi - lo) / 1000.0)
+    early_net = early_raw.astype(float) - base_scaled
+    early_pass = (early_raw > float(ratio) * base_scaled) & (early_net > 0.0)
+
+    if base_counts is not None and len(base_counts) >= 5:
+        med = float(np.median(base_counts))
+        mad = float(np.median(np.abs(base_counts - med)))
+        burst_flags = (base_counts > med + 5.0 * 1.4826 * mad) if mad > 0 else np.zeros(n, dtype=bool)
+    else:
+        burst_flags = np.zeros(n, dtype=bool)
+
+    half = n // 2
+    if half >= 1:
+        first_half = float(np.mean(early_net[:half]))
+        last_half = float(np.mean(early_net[half:]))
+    else:
+        first_half = float(np.mean(early_net))
+        last_half = float(np.mean(early_net))
+    ratio_last_first = _finite_or_none(last_half / first_half) if first_half > 0 else None
+
+    if getattr(session, "channels", None) is not None:
+        X = compute_early_spatial_matrix(session, stim_times, early_window_ms=(lo, hi))
+        loo_stats = _strict_loo_cosine_stats(X)
+        loo_cos_median = loo_stats["median"]
+        loo_cos_pct_ge_070 = loo_stats["pct_ge_070"]
+    else:
+        loo_cos_median = None
+        loo_cos_pct_ge_070 = None
+
+    early_mean = _finite_or_none(np.mean(early_raw))
+    early_median = _finite_or_none(np.median(early_raw))
+    net_mean = _finite_or_none(np.mean(early_net))
+    net_median = _finite_or_none(np.median(early_net))
+    base_scaled_median = _finite_or_none(np.median(base_scaled))
+    snr = (
+        _finite_or_none(net_median / max(base_scaled_median, 1.0))
+        if (net_median is not None and base_scaled_median is not None)
+        else None
+    )
+    pass_trials = int(np.sum(early_pass))
+    prestim_burst_trials = int(np.sum(burst_flags))
+
+    def _check_tier(tier_cfg):
+        reasons = []
+        nm_min = float(tier_cfg["net_median_min"])
+        if net_median is None or net_median < nm_min:
+            reasons.append(f"net_median<{nm_min:g}")
+        pass_req = math.ceil(float(tier_cfg["pass_fraction_min"]) * n - 1e-9)
+        if pass_trials < pass_req:
+            reasons.append(f"pass<{pass_req}/{n}")
+        r_min = float(tier_cfg["ratio_min"])
+        r_max = float(tier_cfg["ratio_max"])
+        if ratio_last_first is None or not (r_min <= ratio_last_first <= r_max):
+            reasons.append("ratio_lf_out_of_range")
+        lc_min = float(tier_cfg["loo_cos_min"])
+        if loo_cos_median is not None and loo_cos_median < lc_min:
+            reasons.append(f"loo_cos<{lc_min:.2f}")
+        return reasons
+
+    strong_reasons = _check_tier(crit["strong"])
+    usable_reasons = _check_tier(crit["usable"])
+    if not strong_reasons:
+        grade = "STRONG"
+        reasons = []
+    elif not usable_reasons:
+        grade = "USABLE"
+        reasons = strong_reasons
+    else:
+        grade = "WEAK"
+        reasons = usable_reasons
+
+    per_trial = [
+        dict(
+            early_3_10ms=int(r),
+            early_3_10ms_base_scaled=_finite_or_none(bs),
+            early_3_10ms_net=_finite_or_none(en),
+            early_3_10ms_pass=bool(ep),
+            prestim_burst_flag=bool(bf),
+        )
+        for r, bs, en, ep, bf in zip(early_raw, base_scaled, early_net, early_pass, burst_flags)
+    ]
+    summary = dict(
+        early_3_10ms_mean=early_mean,
+        early_3_10ms_median=early_median,
+        early_3_10ms_net_mean=net_mean,
+        early_3_10ms_net_median=net_median,
+        early_3_10ms_base_scaled_median=base_scaled_median,
+        early_3_10ms_snr=snr,
+        early_3_10ms_pass_trials=pass_trials,
+        early_3_10ms_first_half=_finite_or_none(first_half),
+        early_3_10ms_last_half=_finite_or_none(last_half),
+        early_3_10ms_ratio_last_first=ratio_last_first,
+        early_3_10ms_loo_cos_median=loo_cos_median,
+        early_3_10ms_loo_cos_pct_ge_070=loo_cos_pct_ge_070,
+        early_3_10ms_prestim_burst_trials=prestim_burst_trials,
+        early_3_10ms_has_pre_window=has_pre_window,
+        early_3_10ms_grade=grade,
+        early_3_10ms_eligible=bool(grade in ("STRONG", "USABLE")),
+        early_3_10ms_reasons=reasons,
+    )
+    return per_trial, summary
+
+
 def count_windows(times, starts, width_sec):
     times = np.sort(np.asarray(times, float))
     starts = np.asarray(starts, float)
@@ -121,6 +388,21 @@ def evaluate_probe(session, stim_times, baseline, cfg):
         summary.update(paired_baseline_window_ms=[before_lo,before_hi], response_to_baseline_ratio=ratio,
                        trial_specific_threshold=True, response_threshold_mean=float(thresholds.mean()),
                        baseline_minus50_minus10ms_mean=float(before.mean()))
+    early_trials, early_summary = compute_early_window_metrics(
+        session,
+        stim_times,
+        baseline_window_ms=tuple(cfg.get("paired_baseline_window_ms") or (-50.0, -10.0)),
+        ratio=float(cfg.get("response_to_baseline_ratio", 1.5)),
+        fallback_baseline_mean=(baseline["mean"] if baseline and "mean" in baseline else None),
+        fallback_baseline_window_ms=(baseline["window_ms"] if baseline and "window_ms" in baseline else 40.0),
+    )
+    for row, e_row in zip(trials, early_trials):
+        row.update(e_row)
+    summary.update(early_summary)
+    enforce_early = bool(cfg.get("enforce_early_window_qc", False))
+    if enforce_early:
+        summary["eligible"] = bool(summary["eligible"] and early_summary["early_3_10ms_eligible"])
+    summary["enforce_early_window_qc"] = enforce_early
     return trials, summary
 
 

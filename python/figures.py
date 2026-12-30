@@ -62,18 +62,41 @@ def raster(session, stim_times, stem):
 
 def summary_table(rows, stem):
     configure()
-    fig, ax = plt.subplots(figsize=(7.20, max(1.5, .17 * len(rows) + .5)))
+    fig, ax = plt.subplots(figsize=(8.6, max(1.5, .17 * len(rows) + .5)))
     ax.axis("off")
-    columns = ["Unit", "Electrode", "Success", "Artifact 0–3 ms", "Response 10–50 ms", "Eligible", "Status"]
-    cells = [[r["unit_id"], str(r["electrode"]), f"{r['success_trials']}/{r['all_trials']}",
-              "N/A" if r["artifact_0_3ms_mean"] is None else f"{r['artifact_0_3ms_mean']:.1f}",
-              "N/A" if r["response_10_50ms_mean"] is None else f"{r['response_10_50ms_mean']:.1f}",
-              "Y" if r["eligible"] else "N", r.get("status", "complete")] for r in rows]
+    columns = ["Unit", "Electrode", "Success", "Artifact 0–3 ms", "Response 10–50 ms",
+               "Early 3–10 net", "Early Grade", "Eligible", "Status"]
+    grade_col = columns.index("Early Grade")
+    grade_colors = {"STRONG": "#D5F5E3", "USABLE": "#FCF3CF", "WEAK": "#FADBD8"}
+    cells = []
+    for r in rows:
+        early_net = r.get("early_3_10ms_net_median")
+        early_grade = r.get("early_3_10ms_grade") or "N/A"
+        cells.append([
+            r["unit_id"],
+            str(r["electrode"]),
+            f"{r['success_trials']}/{r['all_trials']}",
+            "N/A" if r.get("artifact_0_3ms_mean") is None else f"{r['artifact_0_3ms_mean']:.1f}",
+            "N/A" if r.get("response_10_50ms_mean") is None else f"{r['response_10_50ms_mean']:.1f}",
+            "N/A" if early_net is None else f"{early_net:.1f}",
+            early_grade,
+            "Y" if r["eligible"] else "N",
+            r.get("status", "complete"),
+        ])
     table = ax.table(cellText=cells, colLabels=columns, loc="center", cellLoc="center")
     table.auto_set_font_size(False)
     table.set_fontsize(5)
     for (row, col), cell in table.get_celld().items():
         cell.set_edgecolor("#D8DEE9")
         cell.set_linewidth(.3)
-        cell.set_facecolor("#A4C8E1" if row == 0 else ("#FFC0CB" if not rows[row - 1]["eligible"] else "white"))
+        if row == 0:
+            cell.set_facecolor("#A4C8E1")
+        else:
+            item = rows[row - 1]
+            row_color = "#FFC0CB" if not item["eligible"] else "white"
+            if col == grade_col:
+                grade = item.get("early_3_10ms_grade") or "N/A"
+                cell.set_facecolor(grade_colors.get(grade, row_color))
+            else:
+                cell.set_facecolor(row_color)
     save(fig, stem)
